@@ -377,6 +377,7 @@ fn apply(
     policy: &mut Policy,
     status: &watch::Sender<Status>,
 ) -> bool {
+    let mut connect_applied = None;
     match command {
         Control::Stop => return false,
         Control::Otp(code) => {
@@ -388,9 +389,10 @@ fn apply(
             *credentials = None;
             policy.manual_otp = None;
         }
-        Control::Connect(value, otp) => {
+        Control::Connect(value, otp, applied) => {
             *credentials = Some(value);
             *desired = true;
+            connect_applied = Some(applied);
             if let Some(code) = otp {
                 policy.set_otp(code);
             }
@@ -400,6 +402,10 @@ fn apply(
     status.send_modify(|s| {
         s.tunnel_ip = None;
         s.connected_since = None;
+        if connect_applied.is_some() {
+            s.state = "connecting".into();
+            s.last_error = None;
+        }
     });
     if policy.locked() && *desired {
         *desired = false;
@@ -417,6 +423,9 @@ fn apply(
             }
             .into()
         });
+    }
+    if let Some(applied) = connect_applied {
+        let _ = applied.send(status.borrow().clone());
     }
     true
 }

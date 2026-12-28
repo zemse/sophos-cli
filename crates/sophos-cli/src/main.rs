@@ -9,6 +9,7 @@ use sophos_cli::ovpn::{validate_profile, RouteMode};
 use sophos_cli::setup::{self, ensure_private_dir, write_private, ConfigFile};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -43,7 +44,7 @@ enum Command {
     },
     /// Run the privileged foreground supervisor (use systemd or launchd for background operation).
     Daemon,
-    /// Connect, prompting for credentials (and a one-time code) absent from the daemon's config.
+    /// Prompt for missing credentials and wait for the VPN to connect.
     Connect,
     /// Give the daemon a one-time code for its next login.
     Otp {
@@ -335,31 +336,7 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 
 async fn control(command: Command, socket: &Path) -> anyhow::Result<()> {
     let request = match command {
-        Command::Connect => {
-            let requirements = ipc::call(socket, Request::Requirements {}).await?;
-            if !requirements.ok {
-                bail!("daemon rejected requirements request");
-            }
-            let username = requirements
-                .need_username
-                .then(prompt_username)
-                .transpose()?;
-            let password = requirements
-                .need_password
-                .then(prompt_password)
-                .transpose()?;
-            // Asked last so the code is as fresh as possible when the daemon uses it.
-            let otp = if requirements.need_otp {
-                prompt_otp(false)?
-            } else {
-                None
-            };
-            Request::Connect {
-                username,
-                password,
-                otp,
-            }
-        }
+        Command::Connect => return connect(socket).await,
         Command::Otp { code } => {
             let otp = match code {
                 Some(code) if valid_otp(&code) => Secret::new(code),
@@ -376,6 +353,15 @@ async fn control(command: Command, socket: &Path) -> anyhow::Result<()> {
             unreachable!()
         }
     };
+    let reply = control_call(socket, request).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&reply.status).context("encoding status")?
+    );
+    Ok(())
+}
+
+async fn control_call(socket: &Path, request: Request) -> anyhow::Result<ipc::Reply> {
     let reply = ipc::call(socket, request).await?;
     if !reply.ok {
         bail!(
@@ -383,11 +369,63 @@ async fn control(command: Command, socket: &Path) -> anyhow::Result<()> {
             reply.error.as_deref().unwrap_or("control request rejected")
         );
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&reply.status).context("encoding status")?
-    );
-    Ok(())
+    Ok(reply)
+}
+
+async fn connect(socket: &Path) -> anyhow::Result<()> {
+    let requirements = control_call(socket, Request::Requirements {}).await?;
+    if requirements.status.state == "connected" {
+        eprintln!("Already connected.");
+        return Ok(());
+    }
+    let username = requirements
+        .need_username
+        .then(prompt_username)
+        .transpose()?;
+    let password = requirements
+        .need_password
+        .then(prompt_password)
+        .transpose()?;
+    // Asked last so the code is as fresh as possible when the daemon uses it.
+    let otp = if requirements.need_otp {
+        prompt_otp(false)?
+    } else {
+        None
+    };
+
+    eprintln!("Connecting...");
+    let mut status = control_call(
+        socket,
+        Request::Connect {
+            username,
+            password,
+            otp,
+        },
+    )
+    .await?
+    .status;
+    let mut waiting_for_otp = false;
+    loop {
+        match status.state.as_str() {
+            "connected" => {
+                eprintln!("Connected.");
+                return Ok(());
+            }
+            "auth_locked" | "disconnected" | "needs_credentials" | "stopped" => {
+                if let Some(error) = status.last_error {
+                    bail!("VPN connection failed: {error}");
+                }
+                bail!("VPN connection ended before connecting ({})", status.state);
+            }
+            "needs_otp" if !waiting_for_otp => {
+                eprintln!("Waiting for a one-time code. Run `sophos otp` in another terminal.");
+            }
+            _ => {}
+        }
+        waiting_for_otp = status.state == "needs_otp";
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        status = control_call(socket, Request::Status {}).await?.status;
+    }
 }
 
 fn totp(command: TotpCommand, dir: &Path, envelope: &Path) -> anyhow::Result<()> {

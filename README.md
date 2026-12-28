@@ -126,7 +126,7 @@ Foreground, in two terminals:
 
 ```bash
 sudo sophos daemon         # terminal 1, keeps running
-sophos connect             # terminal 2: prompts for whatever the config lacks
+sophos connect             # terminal 2: prompts for missing credentials and waits for the tunnel
 sophos status              # JSON: state, tunnel IP, reconnects, last error
 ```
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 pub(super) struct Credentials {
@@ -22,7 +22,7 @@ pub(super) struct Credentials {
 
 pub(super) enum Control {
     /// Credentials, plus a one-time code when the config has no TOTP source.
-    Connect(Credentials, Option<Secret>),
+    Connect(Credentials, Option<Secret>, oneshot::Sender<Status>),
     Otp(Secret),
     Reconnect,
     Disconnect,
@@ -123,6 +123,7 @@ async fn serve(
         need_otp: config.manual_otp(),
         error: None,
     };
+    let mut connect_applied = None;
     let control = match request {
         Request::Requirements {} | Request::Status {} => None,
         Request::Otp { otp } => {
@@ -157,7 +158,13 @@ async fn serve(
                         reply.error = Some("one-time code must be 6 to 10 digits".into());
                         None
                     } else {
-                        Some(Control::Connect(Credentials { username, password }, otp))
+                        let (applied, observed) = oneshot::channel();
+                        connect_applied = Some(observed);
+                        Some(Control::Connect(
+                            Credentials { username, password },
+                            otp,
+                            applied,
+                        ))
                     }
                 }
                 _ => {
@@ -173,6 +180,9 @@ async fn serve(
     };
     if let Some(control) = control {
         tx.send(control).await.context("supervisor stopped")?;
+    }
+    if let Some(applied) = connect_applied {
+        reply.status = applied.await.context("supervisor stopped")?;
     }
     let mut bytes = serde_json::to_vec(&reply)?;
     bytes.push(b'\n');
@@ -209,7 +219,8 @@ pub async fn run(config: Config, operator: u32, socket: PathBuf) -> anyhow::Resu
                 let (config, tx, status) = (config.clone(), tx.clone(), status.clone());
                 handlers.spawn(async move {
                     // Requests and errors are deliberately not logged: they can contain secrets.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), serve(stream, operator, config, tx, status)).await;
+                    // A connect reply can wait for the previous OpenVPN session to shut down.
+                    let _ = tokio::time::timeout(Duration::from_secs(9), serve(stream, operator, config, tx, status)).await;
                 });
             }
             _ = handlers.join_next(), if !handlers.is_empty() => {}
@@ -266,18 +277,33 @@ mod tests {
             let mut bytes = zeroize::Zeroizing::new(serde_json::to_vec(&request).unwrap());
             bytes.push(b'\n');
             client.write_all(&bytes).await.unwrap();
-            let frame = read_frame(&mut client).await.unwrap();
-            let reply: Reply = serde_json::from_slice(&frame).unwrap();
-            assert!(reply.ok && reply.need_username && reply.need_password && !reply.need_otp);
-            task.await.unwrap().unwrap();
             if connect {
-                let Some(Control::Connect(credentials, otp)) = rx.recv().await else {
+                let Some(Control::Connect(credentials, otp, applied)) = rx.recv().await else {
                     panic!("connect command missing");
                 };
                 assert_eq!(otp.unwrap().expose(), "123456");
                 assert_eq!(credentials.username, "public-test-user");
                 assert_eq!(credentials.password.expose(), "public-test-password");
+                assert!(!task.is_finished());
+                assert!(applied
+                    .send(Status {
+                        state: "connecting".into(),
+                        ..Status::default()
+                    })
+                    .is_ok());
             }
+            let frame = read_frame(&mut client).await.unwrap();
+            let reply: Reply = serde_json::from_slice(&frame).unwrap();
+            assert!(reply.ok && reply.need_username && reply.need_password && !reply.need_otp);
+            assert_eq!(
+                reply.status.state,
+                if connect {
+                    "connecting"
+                } else {
+                    "needs_credentials"
+                }
+            );
+            task.await.unwrap().unwrap();
         }
     }
 
