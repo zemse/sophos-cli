@@ -174,12 +174,18 @@ impl Session {
         validate_profile(&profile)?;
         let dir = RunDir::new()?;
         let mode = RouteMode::parse(&config.route_mode).context("invalid routing mode")?;
+        let selected = if mode == RouteMode::Github {
+            crate::selected_routes::load(operator)?
+        } else {
+            Vec::new()
+        };
         let (mut routes, _) = if mode == RouteMode::Github {
             crate::routes::github_ranges().await
         } else {
             (Vec::new(), false)
         };
         if mode == RouteMode::Github {
+            routes.extend(selected);
             routes.extend(
                 crate::routes::egress_host_addrs()
                     .await

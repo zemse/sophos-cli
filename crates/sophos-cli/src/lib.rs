@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod ovpn;
 pub mod portal;
 pub mod routes;
+mod selected_routes;
 pub mod setup;
 pub mod totp;
 

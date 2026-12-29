@@ -358,7 +358,10 @@ route remote_host 255.255.255.255 net_gateway
 
     #[test]
     fn patch_github_mode() {
-        let routes = [(Ipv4Addr::new(140, 82, 112, 0), 20)];
+        let routes = [
+            (Ipv4Addr::new(140, 82, 112, 0), 20),
+            (Ipv4Addr::new(141, 95, 97, 58), 32),
+        ];
         let (out, info) = patch(SAMPLE, &opts(&routes, RouteMode::Github)).unwrap();
         assert_eq!(info.remotes, vec!["vpn.example.com 8443", "10.0.0.1 8443"]);
         assert_eq!(info.cipher.as_deref(), Some("AES-128-CBC"));
@@ -376,6 +379,7 @@ route remote_host 255.255.255.255 net_gateway
         );
         assert!(out.contains("route-nopull\n"));
         assert!(out.contains("route 140.82.112.0 255.255.240.0\n"));
+        assert!(out.contains("route 141.95.97.58 255.255.255.255\n"));
         assert!(out.contains("route remote_host 255.255.255.255 net_gateway\n"));
     }
 
